@@ -15,6 +15,11 @@ poker-engine = { workspace = true }
 serde        = { workspace = true, features = ["derive"] }
 postcard     = { workspace = true }
 thiserror    = { workspace = true }
+tokio        = { workspace = true, optional = true, features = ["io-util"] }
+
+[features]
+default = ["tokio"]
+tokio   = ["dep:tokio"]
 
 [dev-dependencies]
 proptest     = { workspace = true }

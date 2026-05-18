@@ -27,3 +27,15 @@ Captured patterns from corrections, surprises, and successes during this project
 **Pattern:** Workspace lints have `expect_used = "warn"` which becomes `-D warnings` in CI. The poker engine's state machine has many `.expect("seat exists")` / `.expect("deck has cards")` calls that *cannot* fail given the engine's invariants. Replacing them with `unwrap_or_else(|| unreachable!())` or hand-rolled `match` arms is uglier and no safer.
 
 **Rule:** Treat `expect_used` / `unwrap_used` as a *boundary* lint. Allow them at the module level inside engine internals where invariants are statically guaranteed, with a top-of-file comment explaining the policy. Keep them strict at boundary methods that take user input — those must return `Result`. See the lint-policy block at the top of [crates/poker-engine/src/state/table.rs](../crates/poker-engine/src/state/table.rs).
+
+## 2026-05-18 — Consuming-API meets `&mut self` actor: use `Option<T>` + `take()`
+
+**Pattern:** The poker engine's `TableState::apply(self, ...) -> (Self, Vec<Event>)` is functional by design. The server's `TableActor` is `&mut self`. To call apply, I had to `std::mem::replace(&mut self.state, placeholder)` — and my placeholder used `TableState::new(vec![], ...)` which always errors because empty seats are invalid. The actor panicked the first time it tried to start a hand. Three TCP clients sat connected with `Welcome` + `Seated` and then ... nothing. Took one real run to surface.
+
+**Rule:** When a `&mut self` method needs to call a consuming API on a struct field, use `Option<T>` for the field and `.take()` / put-back. Avoid `mem::replace` with a "valid placeholder" — placeholders for non-trivial types tend to also be invalid, and the bug only surfaces on the unhappy path. Validate inputs *before* the `.take()` so errors don't lose state. See [crates/poker-server/src/actors.rs](../crates/poker-server/src/actors.rs) for the pattern.
+
+## 2026-05-18 — End-to-end test catches actor bugs the unit tests can't
+
+**Pattern:** The engine has 56 tests including a 2.6M-hand cross-check. None of them caught the actor's "placeholder fail" panic — because the engine is correct in isolation. The bug was in *how* the actor used the engine. The end-to-end test caught it on the first run.
+
+**Rule:** Every layer of the stack needs a test that exercises *the next layer up*. Unit tests on the engine prove the engine. Integration tests on the actor (with real channels, real concurrency) prove the actor. Integration tests on the network stack (with real TCP, real sockets) prove the network stack. Skipping a level lets bugs slip through into the next phase where they're more expensive to find.

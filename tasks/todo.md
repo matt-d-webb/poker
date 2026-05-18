@@ -54,21 +54,29 @@ A Mac-only, online multiplayer No-Limit Texas Hold'em poker app. Pure Rust every
 - [ ] ~~Sit-out / timeout~~ *(deferred, not in v1 scope)*
 - [ ] ~~proptest pot conservation property~~ *(integration tests cover chip-conservation; proptest can come later)*
 
-## Phase 3 — `poker-protocol` + `poker-testkit`
+## Phase 3 — `poker-protocol`  *(done — see review)*
 
-- [ ] `ClientMsg` / `ServerMsg` enums with `u16` version prefix
-- [ ] Postcard serialization round-trip tests
-- [ ] Size-limit guards
-- [ ] `poker-testkit`: simulated client driver, fixture loader, fake clock
-- [ ] Fuzz target for protocol decoder
+- [x] `ClientMsg` / `ServerMsg` enums with `u16` version prefix
+- [x] Postcard binary serialization
+- [x] Length-prefixed frame codec with [`MAX_FRAME_BYTES`] guard
+- [x] Async `read_frame` / `write_frame` over tokio
+- [x] Roundtrip tests, version-mismatch rejection, length-prefix invariants
+- [ ] ~~`poker-testkit`: simulated client driver~~ *(end-to-end test absorbed this; testkit stays empty until something else needs it)*
+- [ ] ~~Fuzz target for protocol decoder~~ *(future hardening)*
 
-## Phase 4 — `poker-server` MVP (in-memory)
+## Phase 4 — `poker-server` MVP  *(done — see review)*
 
-- [ ] tokio + axum WebSocket endpoint, TLS via rustls
-- [ ] Connection actor + Table actor + Lobby actor
-- [ ] One playable table, no persistence
-- [ ] Commit-reveal RNG plumbed end-to-end
-- [ ] Integration test: 6 simulated clients play a full hand
+- [x] tokio runtime + tracing + `BIND_ADDR` env config
+- [x] Lobby actor + Table actor (`(Handle + Msg + Actor)` pattern)
+- [x] Per-connection task with reader/writer split
+- [x] One playable table per batch of 3 players, no persistence
+- [x] Commit-reveal RNG plumbed end-to-end (`getrandom` → engine seed → blake3 commit)
+- [x] Integration test: 3 real TCP clients play a full hand end-to-end
+- [x] `poker-client-cli` example for hands-on connect/play
+- [ ] ~~WebSocket transport~~ *(plain TCP for v1 is simpler and proves the same architecture; WebSocket is a thin swap at the connection layer)*
+- [ ] ~~TLS~~ *(transport hardening; deferred to Phase 5)*
+- [ ] ~~Persistence (Postgres / Redis)~~ *(Phase 5)*
+- [ ] ~~Real auth~~ *(Phase 5)*
 
 ## Phase 5 — Persistence + Auth
 
@@ -145,6 +153,45 @@ The CLI prints every event the engine emits — hand start, blinds posted, hole 
 - proptest pot-conservation property (integration tests already verify chip conservation per hand; proptest would generalise it across random action sequences — worth adding but the cost-benefit is lower now).
 - Sit-outs / time banks / mid-hand player events — these are presence/server concerns not table-state concerns.
 - A faster evaluator behind the same API (still deferred from Phase 1).
+
+### Phase 3+4 review — 2026-05-18
+
+**Delivered**: `poker-protocol` ([crates/poker-protocol/src/lib.rs](../crates/poker-protocol/src/lib.rs)) with `ClientMsg`/`ServerMsg`/frame codec, and `poker-server` (lobby + table actors, TCP connection layer, runnable `poker-server` binary). End-to-end integration test ([crates/poker-server/tests/end_to_end.rs](../crates/poker-server/tests/end_to_end.rs)) spawns the server on an ephemeral TCP port and runs three real `TcpStream` clients through a complete hand to showdown — proving the actor-per-table architecture end-to-end with zero shared mutable state. A `poker-client-cli` example lets you point a process at a running server and watch the events stream in.
+
+**Verification**: 62 tests passing across the workspace (42 engine lib + 14 engine integration + 5 protocol + 1 server end-to-end + others). `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, all green.
+
+**Demo path (try it):**
+
+```bash
+# Terminal 1
+cargo run -p poker-server
+
+# Terminals 2, 3, 4 — in any order, server seats the first 3
+cargo run -p poker-server --example client_cli -- 101 call
+cargo run -p poker-server --example client_cli -- 102 call
+cargo run -p poker-server --example client_cli -- 103 call
+```
+
+**Key architectural choices worth flagging:**
+
+1. **Plain TCP + length-prefixed binary frames, not WebSocket.** Same actor logic; WebSocket is a thin connection-layer swap. The proof point we want from this phase is the actor model, not the transport. ADR-worthy if we keep TCP long-term; for v1 it's a deliberate scope cut.
+
+2. **`Option<TableState>` in the table actor.** The engine's `apply` consumes `self` by value (the functional API that makes replays trivial). To use it from `&mut self` actor code we `.take()` the inner state, transition, and put the new state back. Validation happens *before* the take so errors don't lose state. Captured as a lesson because this took one real failed test to find.
+
+3. **Lobby is the dispatcher for `Act`.** The MVP routes Action commands through the lobby (single `HashMap` lookup) instead of giving each connection a `TableHandle` directly. Simple, scales fine to one-box, and migrates cleanly to per-table sharding later (the lookup becomes a hash on `table_id`).
+
+4. **`ServerMsg::ActionRequired` as the turn-driver.** Clients don't maintain a shadow `TableState`; the server broadcasts a `ActionRequired { hand_id, seat_id }` after every state advance, and clients gate their `Act` sends on receiving one addressed to them. Saves the entire class of "did I correctly mirror the engine state" bugs on the client side.
+
+5. **Engine `apply` consumes `self` was the right call.** The actor-side `Option` dance is a small price for the engine to be functionally pure (replays, audits, snapshots are trivial). I considered refactoring to `&mut self` but the actor cost is small while the engine-purity win is big.
+
+**Deferred (in backlog):**
+
+- WebSocket + TLS transport (Phase 5).
+- PostgreSQL persistence + Redis event bus (Phase 5).
+- Real auth: signed JWT, Argon2id password hashing (Phase 5).
+- Fuzz target for the protocol decoder.
+- Multi-hand sessions (a table currently exits after one hand).
+- Sit-out / re-buy / leave-mid-hand.
 
 ### Lessons
 

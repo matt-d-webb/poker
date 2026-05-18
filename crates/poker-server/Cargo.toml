@@ -24,6 +24,10 @@ blake3         = { workspace = true }
 poker-testkit  = { workspace = true }
 tokio          = { workspace = true, features = ["test-util"] }
 
+[[example]]
+name = "client_cli"
+path = "examples/client_cli.rs"
+
 [[bin]]
 name = "poker-server"
 path = "src/main.rs"
