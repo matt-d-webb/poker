@@ -16,6 +16,11 @@ poker-protocol = { workspace = true }
 tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 tracing        = { workspace = true }
 tracing-subscriber = { workspace = true }
+# TLS + WebSocket transport
+tokio-tungstenite = { workspace = true }
+tokio-rustls   = { workspace = true }
+rustls         = { workspace = true }
+futures-util   = { workspace = true }
 
 # Native GUI stack. egui-on-wgpu IS pure-Rust + Metal under the hood — wgpu's
 # Metal backend talks to AppKit/MetalKit. winit handles windowing via AppKit.

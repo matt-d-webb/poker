@@ -2,28 +2,27 @@
 //!
 //! Wire types shared between [`poker_client`] and [`poker_server`].
 //!
-//! ## Frame format
+//! ## Wire format
 //!
-//! Each TCP frame is `u32 length || u16 version || postcard(message)` where:
+//! Each application message is a single WebSocket binary frame carrying
+//! `u16 version || postcard(message)`:
 //!
-//! - `length` is a big-endian byte count for the payload that follows (excluding
-//!   itself). Receivers reject frames over [`MAX_FRAME_BYTES`] before reading the body.
-//! - `version` is [`PROTOCOL_VERSION`]; receivers reject mismatched versions.
+//! - `version` is [`PROTOCOL_VERSION`]; receivers reject mismatched versions
+//!   before they decode the body.
 //! - `postcard(message)` is the binary-serialised [`ClientMsg`] or [`ServerMsg`].
 //!
-//! Postcard is a compact, schema-stable, no_std-friendly format. Versioning sits at
-//! the frame level so we can evolve message shapes without breaking the codec.
+//! WebSocket handles framing for us (length-prefixing, fragmentation, control
+//! frames). The transport layer is `WSS://` only — TLS is mandatory and
+//! managed by [`tokio_rustls`]. Plain-TCP framing was retired in favour of a
+//! single secure-by-default transport.
 //!
 //! ## Why postcard
 //!
 //! - Tiny binary footprint (vs JSON / CBOR).
 //! - Uses `serde` derives, so message structs/enums are ergonomic Rust.
-//! - Cross-platform-stable encoding (no float-endianness surprises, no
-//!   implementation-defined varint widths).
+//! - Cross-platform-stable encoding.
 
 #![forbid(unsafe_code)]
-
-use std::io;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,11 +37,10 @@ pub use poker_engine::{
 /// Both sides reject unknown versions on the wire.
 pub const PROTOCOL_VERSION: u16 = 1;
 
-/// Maximum bytes for a single frame *payload* (not counting the length prefix).
-///
-/// Defends the server against an attacker who tries to make us allocate huge buffers.
-/// 64 KiB is far more than the largest sensible message (a whole hand event log fits).
-pub const MAX_FRAME_BYTES: u32 = 64 * 1024;
+/// Maximum WebSocket message size accepted by either side. Defends against an
+/// attacker who tries to make us allocate huge buffers. A whole hand event log
+/// fits comfortably under 64 KiB.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 // ====================================================================================
 // Messages
@@ -109,18 +107,15 @@ pub enum ServerMsg {
 }
 
 // ====================================================================================
-// Frame codec
+// Encoding
 // ====================================================================================
 
 /// Encoding / decoding errors.
 #[derive(Debug, Error)]
 pub enum FrameError {
-    /// IO failure on the underlying transport.
-    #[error("io: {0}")]
-    Io(#[from] io::Error),
-    /// Frame length exceeded [`MAX_FRAME_BYTES`].
+    /// Frame exceeded [`MAX_FRAME_BYTES`].
     #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
-    FrameTooLarge(u32),
+    FrameTooLarge(usize),
     /// Protocol version on the wire didn't match [`PROTOCOL_VERSION`].
     #[error("protocol version mismatch: peer sent {got}, we speak {expected}")]
     VersionMismatch {
@@ -132,31 +127,36 @@ pub enum FrameError {
     /// Postcard couldn't decode the body.
     #[error("decode: {0}")]
     Decode(#[from] postcard::Error),
-    /// Connection closed cleanly while waiting for the next frame.
-    #[error("peer closed connection")]
+    /// Got a non-binary WebSocket frame (text, close, etc.) where a binary was required.
+    #[error("unexpected non-binary frame")]
+    UnexpectedFrameKind,
+    /// IO / transport error while reading or writing.
+    #[error("transport: {0}")]
+    Transport(String),
+    /// Peer closed cleanly.
+    #[error("peer closed")]
     Closed,
 }
 
-/// Encode a message into a `Vec<u8>` ready to be written to the wire (length prefix +
-/// version + payload).
+/// Encode a message into the payload of a single WebSocket binary frame.
+/// Output is `u16 version || postcard(msg)`.
 pub fn encode<M: Serialize>(msg: &M) -> Result<Vec<u8>, postcard::Error> {
     let body = postcard::to_stdvec(msg)?;
-    // 4 length + 2 version + body.len() payload.
-    let mut frame = Vec::with_capacity(4 + 2 + body.len());
-    let payload_len_usize = 2 + body.len();
-    let payload_len: u32 =
-        payload_len_usize.try_into().map_err(|_| postcard::Error::SerializeBufferFull)?;
-    frame.extend_from_slice(&payload_len.to_be_bytes());
-    frame.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    frame.extend_from_slice(&body);
-    Ok(frame)
+    let mut buf = Vec::with_capacity(2 + body.len());
+    buf.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
 }
 
-/// Decode a frame body (everything *after* the 4-byte length prefix) into a message.
-/// The first two bytes are the protocol version; the rest is the postcard body.
+/// Decode a frame payload (the bytes of a single WebSocket binary frame) into a
+/// message. The first two bytes are the protocol version; the rest is the
+/// postcard body.
 pub fn decode<M: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<M, FrameError> {
     if payload.len() < 2 {
         return Err(FrameError::Decode(postcard::Error::DeserializeUnexpectedEnd));
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge(payload.len()));
     }
     let version = u16::from_be_bytes([payload[0], payload[1]]);
     if version != PROTOCOL_VERSION {
@@ -168,57 +168,14 @@ pub fn decode<M: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<M, Frame
 }
 
 // ====================================================================================
-// Async read/write helpers
+// Async transport (WebSocket + TLS)
 // ====================================================================================
 
-#[cfg(feature = "tokio")]
-mod async_codec {
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(feature = "transport")]
+pub mod transport;
 
-    use super::{FrameError, MAX_FRAME_BYTES};
-
-    /// Read one length-prefixed frame from `reader` and decode it.
-    pub async fn read_frame<R, M>(reader: &mut R) -> Result<M, FrameError>
-    where
-        R: AsyncRead + Unpin,
-        M: serde::de::DeserializeOwned,
-    {
-        let mut len_buf = [0u8; 4];
-        match reader.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(FrameError::Closed)
-            }
-            Err(e) => return Err(FrameError::Io(e)),
-        }
-        let len = u32::from_be_bytes(len_buf);
-        if len > MAX_FRAME_BYTES {
-            return Err(FrameError::FrameTooLarge(len));
-        }
-        let mut payload = vec![0u8; len as usize];
-        reader.read_exact(&mut payload).await?;
-        super::decode(&payload)
-    }
-
-    /// Encode `msg` and write it as a single frame to `writer`.
-    ///
-    /// `M: Sync` is required so the returned future is `Send` (clippy's
-    /// `future_not_send` rule catches the otherwise-easy mistake of accidentally
-    /// holding non-Sync references across an `.await`).
-    pub async fn write_frame<W, M>(writer: &mut W, msg: &M) -> Result<(), FrameError>
-    where
-        W: AsyncWrite + Unpin + Send,
-        M: serde::Serialize + Sync,
-    {
-        let bytes = super::encode(msg)?;
-        writer.write_all(&bytes).await?;
-        writer.flush().await?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "tokio")]
-pub use async_codec::{read_frame, write_frame};
+#[cfg(feature = "transport")]
+pub use transport::{read_msg, write_msg, WsRead, WsWrite};
 
 // ====================================================================================
 // Tests
@@ -233,9 +190,7 @@ mod tests {
     fn client_msg_roundtrip() {
         let msg = ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, player_id: PlayerId(42) };
         let bytes = encode(&msg).unwrap();
-        // Strip the length prefix; decode handles version + body.
-        let payload = &bytes[4..];
-        let back: ClientMsg = decode(payload).unwrap();
+        let back: ClientMsg = decode(&bytes).unwrap();
         assert_eq!(msg, back);
     }
 
@@ -243,8 +198,7 @@ mod tests {
     fn server_msg_roundtrip() {
         let msg = ServerMsg::Welcome { server_protocol_version: 1, player_id: PlayerId(7) };
         let bytes = encode(&msg).unwrap();
-        let payload = &bytes[4..];
-        let back: ServerMsg = decode(payload).unwrap();
+        let back: ServerMsg = decode(&bytes).unwrap();
         assert_eq!(msg, back);
     }
 
@@ -252,14 +206,12 @@ mod tests {
     fn action_act_roundtrip() {
         let msg = ClientMsg::Act(Action::Raise(80));
         let bytes = encode(&msg).unwrap();
-        let payload = &bytes[4..];
-        let back: ClientMsg = decode(payload).unwrap();
+        let back: ClientMsg = decode(&bytes).unwrap();
         assert_eq!(msg, back);
     }
 
     #[test]
     fn rejects_wrong_protocol_version() {
-        // Hand-build a payload with a bogus version.
         let mut payload = Vec::new();
         payload.extend_from_slice(&9999u16.to_be_bytes());
         payload.push(0);
@@ -268,12 +220,16 @@ mod tests {
     }
 
     #[test]
-    fn length_prefix_is_payload_length() {
-        // The 4-byte length prefix counts payload bytes (version + postcard body),
-        // NOT including itself.
+    fn rejects_oversize_frame() {
+        let huge = vec![0u8; MAX_FRAME_BYTES + 1];
+        let err = decode::<ClientMsg>(&huge).unwrap_err();
+        assert!(matches!(err, FrameError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn encoded_starts_with_version() {
         let msg = ClientMsg::Ping;
         let bytes = encode(&msg).unwrap();
-        let prefix = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        assert_eq!(prefix as usize, bytes.len() - 4);
+        assert_eq!(&bytes[0..2], &PROTOCOL_VERSION.to_be_bytes());
     }
 }

@@ -32,6 +32,7 @@
 pub mod app;
 pub mod net;
 pub mod state;
+pub mod tls;
 
 pub use app::PokerApp;
 pub use net::{spawn_network_thread, GuiToNet, NetToGui};

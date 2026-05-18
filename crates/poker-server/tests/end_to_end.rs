@@ -1,24 +1,28 @@
 //! End-to-end smoke test for the network stack:
 //!
-//! - boots the server in-process on an ephemeral TCP port
-//! - connects three real `TcpStream`s
+//! - boots the server in-process on an ephemeral TCP port (WSS via self-signed cert)
+//! - connects three real WebSocket-over-TLS clients
 //! - each plays the hand to showdown using `ActionRequired` to drive turns
 //! - asserts every public event reached every client, hole cards reached only their
 //!   owner, and chip conservation held.
 //!
 //! This is the proof point for the actor-per-table architecture: three concurrent
 //! tasks sharing zero mutable state coordinate a real poker hand purely by mpsc
-//! channels over real TCP.
+//! channels — over real TLS-encrypted WebSocket frames.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::match_wild_err_arm)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use poker_engine::state::{Action, HandEvent, PlayerId, SeatId};
-use poker_protocol::{read_frame, write_frame, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+use poker_protocol::{read_msg, write_msg, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 
 const PLAYER_IDS: [u64; 3] = [101, 102, 103];
 
@@ -145,40 +149,49 @@ struct ClientLog {
 
 /// Drive a single client through one full hand using Call/Check actions.
 async fn drive_client(addr: std::net::SocketAddr, player_id: u64) -> ClientLog {
-    let stream = TcpStream::connect(addr).await.expect("connect");
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let _ = tcp.set_nodelay(true);
 
-    write_frame(
+    // TLS handshake using the test's insecure client config (trusts the server's
+    // self-signed cert).
+    let server_name = ServerName::try_from(addr.ip().to_string()).expect("server name");
+    let config = poker_client::tls::insecure_client_config();
+    let connector = TlsConnector::from(Arc::new(config));
+    let tls = connector.connect(server_name, tcp).await.expect("tls");
+
+    // WebSocket handshake.
+    let url = format!("wss://{addr}/poker");
+    let (ws, _) = tokio_tungstenite::client_async(url, tls).await.expect("ws handshake");
+    let (writer, reader) = ws.split();
+    let mut writer = writer;
+    let mut reader = reader;
+
+    write_msg(
         &mut writer,
         &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, player_id: PlayerId(player_id) },
     )
     .await
     .expect("send hello");
-    write_frame(&mut writer, &ClientMsg::JoinTable).await.expect("send join");
+    write_msg(&mut writer, &ClientMsg::JoinTable).await.expect("send join");
 
     let mut msgs: Vec<ServerMsg> = Vec::new();
     let mut my_seat: Option<SeatId> = None;
 
     loop {
-        // Per-frame timeout so a stuck server doesn't hang the test.
-        let m =
-            match timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(&mut reader)).await {
-                Ok(Ok(m)) => m,
-                Ok(Err(_)) => break,
-                Err(_) => panic!("client {player_id} read timeout — msgs so far: {msgs:?}"),
-            };
+        let m = match timeout(Duration::from_secs(10), read_msg::<_, ServerMsg>(&mut reader)).await
+        {
+            Ok(Ok(m)) => m,
+            Ok(Err(_)) => break,
+            Err(_) => panic!("client {player_id} read timeout — msgs so far: {msgs:?}"),
+        };
         msgs.push(m.clone());
         match m {
             ServerMsg::Seated { seat_id } => my_seat = Some(seat_id),
             ServerMsg::ActionRequired { seat_id, .. } if Some(seat_id) == my_seat => {
-                // Limped-pot pacing: Call (or Check if no bet — server resolves either).
-                if write_frame(&mut writer, &ClientMsg::Act(Action::Call)).await.is_err() {
+                if write_msg(&mut writer, &ClientMsg::Act(Action::Call)).await.is_err() {
                     break;
                 }
-                if write_frame(&mut writer, &ClientMsg::Act(Action::Check)).await.is_err() {
-                    // Second send is a no-op if it's not our turn; server rejects.
-                }
+                let _ = write_msg(&mut writer, &ClientMsg::Act(Action::Check)).await;
             }
             ServerMsg::Event(HandEvent::HandComplete { .. }) => break,
             _ => {}

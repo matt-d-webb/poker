@@ -11,15 +11,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-poker-engine = { workspace = true }
-serde        = { workspace = true, features = ["derive"] }
-postcard     = { workspace = true }
-thiserror    = { workspace = true }
-tokio        = { workspace = true, optional = true, features = ["io-util"] }
+poker-engine     = { workspace = true }
+serde            = { workspace = true, features = ["derive"] }
+postcard         = { workspace = true }
+thiserror        = { workspace = true }
+tokio            = { workspace = true, optional = true, features = ["io-util", "net"] }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util     = { workspace = true, optional = true }
+tokio-rustls     = { workspace = true, optional = true }
 
 [features]
-default = ["tokio"]
-tokio   = ["dep:tokio"]
+default   = ["transport"]
+# Async transport over WebSocket + TLS via tokio-tungstenite + tokio-rustls.
+transport = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:tokio-rustls"]
 
 [dev-dependencies]
 proptest     = { workspace = true }
