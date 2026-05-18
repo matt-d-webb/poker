@@ -34,11 +34,13 @@
 #![forbid(unsafe_code)]
 
 pub mod actors;
+pub mod auth;
 pub mod connection;
 pub mod tls;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -46,6 +48,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
 
 pub use crate::actors::{lobby_target_size, LobbyHandle, LobbyMsg};
+pub use crate::auth::TokenConfig;
 
 /// Server-side error.
 #[derive(Debug, Error)]
@@ -85,31 +88,48 @@ impl Server {
     }
 
     /// Bind a TCP listener, build TLS material, and spawn the accept loop.
-    /// Returns once the listener is up and accepting; the rest happens on
-    /// background tasks. The server stays alive for as long as the returned
-    /// handle is held.
+    /// Returns once the listener is up and accepting.
+    ///
+    /// Auth mode is selected by the `PP_JWT_SECRET` env var:
+    /// - **Set**: prod mode — `Hello { token }` must carry a JWT signed with
+    ///   this secret. Tokens are valid for `PP_JWT_LIFETIME_SECS` (default 86400).
+    /// - **Unset**: dev mode — `token` is interpreted as a literal decimal
+    ///   `player_id`. Used by integration tests and local play.
     pub async fn start(addr: SocketAddr) -> Result<Self, ServerError> {
         let listener =
             TcpListener::bind(addr).await.map_err(|source| ServerError::Bind { addr, source })?;
         let actual = listener.local_addr().unwrap_or(addr);
         let (tls_config, fingerprint) = tls::generate_self_signed_server_config()?;
+        let token_config: Option<Arc<TokenConfig>> = std::env::var("PP_JWT_SECRET").ok().map(|s| {
+            let lifetime_secs: u64 = std::env::var("PP_JWT_LIFETIME_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(86_400);
+            Arc::new(TokenConfig::from_hmac_secret(
+                s.as_bytes(),
+                Duration::from_secs(lifetime_secs),
+            ))
+        });
         info!(
             %actual,
             fingerprint = %fingerprint,
+            auth = if token_config.is_some() { "jwt" } else { "dev (trust-claim)" },
             "poker-server listening (wss); pin this fingerprint on the client"
         );
         let acceptor = TlsAcceptor::from(tls_config);
         let lobby = Self::spawn_lobby();
         let lobby_for_loop = lobby.clone();
         let acceptor_for_loop = Arc::new(acceptor);
+        let token_for_loop = token_config;
         let accept_task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
                         let lobby = lobby_for_loop.clone();
                         let acceptor = Arc::clone(&acceptor_for_loop);
+                        let tok = token_for_loop.clone();
                         tokio::spawn(async move {
-                            connection::handle_connection(stream, peer, lobby, acceptor).await;
+                            connection::handle_connection(stream, peer, lobby, acceptor, tok).await;
                         });
                     }
                     Err(e) => {

@@ -49,13 +49,20 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Anything a client can send to the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// First message in any connection. v1 trusts the client's claimed `player_id`;
-    /// real auth (signed tokens) lands in a later phase.
+    /// First message in any connection.
+    ///
+    /// `token` carries auth material:
+    /// - **Prod mode** (server has a JWT signing key configured): a signed
+    ///   JWT issued by the server's signup/signin flow. Server validates the
+    ///   signature + expiry and extracts the player id.
+    /// - **Dev mode** (no signing key configured): a literal decimal `player_id`
+    ///   as a string (e.g. `"101"`). Server parses and trusts it. This is the
+    ///   path used by integration tests and local hand-on play.
     Hello {
         /// Protocol version the client speaks.
         protocol_version: u16,
-        /// The player this connection acts as.
-        player_id: PlayerId,
+        /// Auth token. See variant docs for prod vs dev mode.
+        token: String,
     },
     /// Take the next available seat at the lobby's open table.
     JoinTable,
@@ -188,7 +195,7 @@ mod tests {
 
     #[test]
     fn client_msg_roundtrip() {
-        let msg = ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, player_id: PlayerId(42) };
+        let msg = ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, token: "42".to_owned() };
         let bytes = encode(&msg).unwrap();
         let back: ClientMsg = decode(&bytes).unwrap();
         assert_eq!(msg, back);

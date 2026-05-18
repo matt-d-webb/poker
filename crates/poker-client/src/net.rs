@@ -136,9 +136,12 @@ async fn net_main(
     };
     let (mut writer, mut reader) = ws.split();
 
-    // Send Hello immediately.
+    // Send Hello immediately. In dev mode the server accepts the literal
+    // player_id as the token. Set `PP_AUTH_TOKEN` in the env to send a real
+    // JWT instead — the client doesn't care which it is.
+    let token = std::env::var("PP_AUTH_TOKEN").unwrap_or_else(|_| player_id.0.to_string());
     if let Err(e) =
-        write_msg(&mut writer, &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, player_id })
+        write_msg(&mut writer, &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, token })
             .await
     {
         let _ = net_tx.send(NetToGui::Disconnected(format!("write hello: {e}")));

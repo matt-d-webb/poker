@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use poker_engine::state::{Action, HandEvent, PlayerId, SeatId};
+use poker_engine::state::{Action, HandEvent, SeatId};
 use poker_protocol::{read_msg, write_msg, ClientMsg, ServerMsg, PROTOCOL_VERSION};
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -168,7 +168,7 @@ async fn drive_client(addr: std::net::SocketAddr, player_id: u64) -> ClientLog {
 
     write_msg(
         &mut writer,
-        &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, player_id: PlayerId(player_id) },
+        &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, token: player_id.to_string() },
     )
     .await
     .expect("send hello");

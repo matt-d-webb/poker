@@ -19,6 +19,7 @@ tracing-subscriber = { workspace = true }
 thiserror      = { workspace = true }
 getrandom      = { workspace = true }
 blake3         = { workspace = true }
+serde          = { workspace = true, features = ["derive"] }
 # TLS + WebSocket transport
 tokio-tungstenite = { workspace = true }
 tokio-rustls   = { workspace = true }
@@ -26,6 +27,11 @@ rustls         = { workspace = true }
 rcgen          = { workspace = true }
 sha2           = { workspace = true }
 futures-util   = { workspace = true }
+# Auth primitives
+argon2         = { workspace = true }
+jsonwebtoken   = { workspace = true }
+chrono         = { workspace = true }
+rand           = { workspace = true, features = ["std", "std_rng"] }
 
 [dev-dependencies]
 poker-testkit  = { workspace = true }

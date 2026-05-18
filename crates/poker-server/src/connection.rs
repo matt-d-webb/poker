@@ -7,6 +7,11 @@
 //! 4. Routes incoming `ClientMsg`s to the lobby; drains an outbound
 //!    `mpsc<ServerMsg>` to the wire.
 
+// `handle_connection` is a single linear flow (handshake → dispatch loop) that
+// reads more naturally as one function than as a chain of helpers. Skip the
+// length lint here.
+#![allow(clippy::too_many_lines)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -19,16 +24,22 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::actors::LobbyHandle;
+use crate::auth::TokenConfig;
 
 /// Bytes of outbound queue per connection.
 const OUT_QUEUE: usize = 32;
 
 /// Top-level connection driver. Returns when the connection closes.
+///
+/// `token_config` is `Some(…)` in prod (JWTs validated against the configured
+/// signing key) and `None` in dev mode (the token is parsed as a literal
+/// decimal `player_id`).
 pub async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     lobby: LobbyHandle,
     acceptor: Arc<TlsAcceptor>,
+    token_config: Option<Arc<TokenConfig>>,
 ) {
     debug!(%peer, "accepted (tcp)");
     if let Err(e) = stream.set_nodelay(true) {
@@ -85,7 +96,7 @@ pub async fn handle_connection(
         };
 
         match msg {
-            ClientMsg::Hello { protocol_version, player_id: claimed } => {
+            ClientMsg::Hello { protocol_version, token } => {
                 if protocol_version != PROTOCOL_VERSION {
                     let _ = out_tx
                         .send(ServerMsg::Error(format!(
@@ -94,6 +105,21 @@ pub async fn handle_connection(
                         .await;
                     break;
                 }
+                // Resolve token → PlayerId. Prod: verify JWT. Dev: parse as decimal.
+                let resolved = match &token_config {
+                    Some(cfg) => crate::auth::verify_token(cfg, &token).map_err(|e| e.to_string()),
+                    None => token
+                        .parse::<u64>()
+                        .map(PlayerId)
+                        .map_err(|_| "dev-mode token must be a decimal player id".to_owned()),
+                };
+                let claimed = match resolved {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = out_tx.send(ServerMsg::Error(format!("auth: {e}"))).await;
+                        break;
+                    }
+                };
                 player_id = Some(claimed);
                 let _ = out_tx
                     .send(ServerMsg::Welcome {
