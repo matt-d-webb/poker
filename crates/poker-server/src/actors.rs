@@ -273,72 +273,94 @@ impl TableActor {
     async fn run(mut self, mut rx: mpsc::Receiver<TableMsg>) {
         info!(table_size = self.out_by_seat.len(), "table actor running");
 
-        // Generate a seed for the first hand. (RNG lives outside the engine — see
-        // ADR-0002 and the commit-reveal docs in poker-engine::state::shuffle.)
+        // Outer loop: one iteration = one hand. Continues until fewer than two
+        // seats have chips, at which point the table closes for good.
+        loop {
+            if !self.start_next_hand().await {
+                info!("table closing — not enough chipped seats");
+                return;
+            }
+            // Inner loop: drive actions until the hand completes.
+            let hand_finished = loop {
+                let Some(cmd) = rx.recv().await else {
+                    info!("all connections dropped; closing table");
+                    return;
+                };
+                match cmd {
+                    TableMsg::Act { player_id, action } => {
+                        let Some(&seat_id) = self.seat_by_player.get(&player_id) else {
+                            warn!(?player_id, "action from unknown player");
+                            continue;
+                        };
+                        let current_to_act = self.state.as_ref().and_then(|s| s.to_act);
+                        if current_to_act != Some(seat_id) {
+                            self.send_to(
+                                seat_id,
+                                ServerMsg::Error(format!(
+                                    "not your turn; expected seat {current_to_act:?}"
+                                )),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let owned = self.state.take().expect("state present mid-hand");
+                        let (new_state, events) = match owned.apply(action) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.send_to(seat_id, ServerMsg::Error(format!("{e}"))).await;
+                                // `apply` consumed the state; we can't recover the hand.
+                                // Abort this table — the connection layer will see the
+                                // dropped senders and clean up.
+                                return;
+                            }
+                        };
+                        self.state = Some(new_state);
+                        self.dispatch_events(events).await;
+                        if self.hand_is_complete() {
+                            break true;
+                        }
+                    }
+                }
+            };
+            if !hand_finished {
+                return;
+            }
+            // Short breather between hands so observers see the gap. Real product
+            // would also wait for sit-out / re-buy decisions here.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Start the next hand. Returns `false` if fewer than 2 seats have chips.
+    async fn start_next_hand(&mut self) -> bool {
+        let chipped = self
+            .state
+            .as_ref()
+            .map_or(self.out_by_seat.len(), |s| s.seats.iter().filter(|x| x.stack > 0).count());
+        if chipped < 2 {
+            return false;
+        }
         let mut seed = [0u8; 32];
         if let Err(e) = getrandom::getrandom(&mut seed) {
             warn!(?e, "getrandom failed; using zeroed seed (TEST ONLY)");
         }
-
-        // Start the hand. `take` pulls the state out for the consuming `start_hand`
-        // call; we put the returned new state back into `self.state`.
-        let owned = self.state.take().expect("state present at startup");
+        let owned = self.state.take().expect("state present between hands");
         let (state, events) = match owned.start_hand(seed) {
             Ok(r) => r,
             Err(e) => {
                 self.broadcast(ServerMsg::Error(format!("start_hand failed: {e}"))).await;
-                return;
+                return false;
             }
         };
         self.state = Some(state);
         self.dispatch_events(events).await;
+        true
+    }
 
-        // Drive the rest of the hand via incoming `Act` commands.
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                TableMsg::Act { player_id, action } => {
-                    let Some(&seat_id) = self.seat_by_player.get(&player_id) else {
-                        warn!(?player_id, "action from unknown player");
-                        continue;
-                    };
-                    // Validate it's this seat's turn *before* taking the state out.
-                    // If we took first and then errored, we'd lose the state.
-                    let current_to_act = self.state.as_ref().and_then(|s| s.to_act);
-                    if current_to_act != Some(seat_id) {
-                        self.send_to(
-                            seat_id,
-                            ServerMsg::Error(format!(
-                                "not your turn; expected seat {current_to_act:?}"
-                            )),
-                        )
-                        .await;
-                        continue;
-                    }
-                    let owned = self.state.take().expect("state present mid-hand");
-                    let (new_state, events) = match owned.apply(action) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // `apply` consumed the state. We can't easily recover —
-                            // for MVP, treat any apply-error as a fatal hand abort.
-                            // This path should not be reachable because we validated
-                            // `to_act` above; only bad action *content* (e.g. a Raise
-                            // size below min-raise) would land here, and that's a
-                            // client bug that warrants ending the hand.
-                            self.send_to(seat_id, ServerMsg::Error(format!("{e}"))).await;
-                            return;
-                        }
-                    };
-                    self.state = Some(new_state);
-                    self.dispatch_events(events).await;
-                    if let Some(s) = &self.state {
-                        if matches!(s.street, poker_engine::state::Street::Complete) {
-                            info!("hand complete; table actor shutting down");
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+    fn hand_is_complete(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| matches!(s.street, poker_engine::state::Street::Complete))
     }
 
     /// Broadcast a single ServerMsg to every seat.
