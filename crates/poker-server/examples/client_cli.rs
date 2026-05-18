@@ -110,8 +110,9 @@ async fn main() -> ExitCode {
                 }
             }
             ServerMsg::Event(HandEvent::HandComplete { .. }) => {
-                println!("== hand complete ==");
-                return ExitCode::from(0);
+                println!("== hand complete, waiting for next hand ==");
+                // Stay connected — the server auto-starts the next hand. The
+                // bot only exits when the connection drops.
             }
             _ => {}
         }
