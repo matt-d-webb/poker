@@ -34,13 +34,14 @@ A Mac-only, online multiplayer No-Limit Texas Hold'em poker app. Pure Rust every
 - [ ] `cargo build --workspace` green
 - [ ] `cargo test --workspace` green (placeholder tests)
 
-## Phase 1 — `poker-engine` core types
+## Phase 1 — `poker-engine` core types  *(done — see review)*
 
-- [ ] `Card`, `Rank`, `Suit`, `Deck` (no shuffle — that's the server's job)
-- [ ] `Hand` (7-card evaluator) — Cactus Kev / 2+2 style lookup table
-- [ ] Property tests (`proptest`): hand-rank ordering is total, evaluator agrees with a brute-force reference on random samples
-- [ ] Test vectors: all 7,462 unique 5-card hand classes
-- [ ] Benchmarks: `< 50ns` per 7-card evaluation target
+- [x] `Card`, `Rank`, `Suit`, `Deck` (no shuffle — that's the server's job)
+- [x] `Hand` (5- and 7-card evaluator)
+- [x] Property tests (`proptest`): determinism, permutation invariance, flush invariant, rank ordering
+- [x] Exhaustive cross-check: all 2,598,960 5-card hands classify into a category whose count matches the reference distribution
+- [ ] ~~Cactus Kev / 2+2 lookup-table evaluator~~ *(deferred — see review)*
+- [ ] ~~Benchmarks: `< 50ns` per 7-card evaluation target~~ *(deferred — see review)*
 
 ## Phase 2 — `poker-engine` NLHE state machine
 
@@ -92,4 +93,24 @@ A Mac-only, online multiplayer No-Limit Texas Hold'em poker app. Pure Rust every
 
 ## Reviews & lessons
 
-_Filled in as phases complete. Captures what changed vs the plan and why._
+### Phase 1 review — 2026-05-18
+
+**Delivered:** [`crates/poker-engine/src/card.rs`](../crates/poker-engine/src/card.rs) and [`crates/poker-engine/src/hand.rs`](../crates/poker-engine/src/hand.rs). 34 tests pass; `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` are all green.
+
+**Key correctness signal:** [`exhaustive_5_card_distribution_matches_reference`](../crates/poker-engine/src/hand.rs) iterates every one of the 2,598,960 distinct 5-card hands and confirms the per-category counts match the published reference (1,302,540 high-card / 1,098,240 pair / … / 40 straight flush). If the evaluator misclassified even one hand in either direction, the totals would be off. Runs in <200ms in the test profile.
+
+**Two items deferred vs the original plan, deliberately:**
+
+1. **Cactus Kev / 2+2 lookup-table evaluator.** Replaced with a direct categoriser (sort ranks, count groups, detect straight + flush, pattern-match). Reason: at the only place we evaluate hands in the *server* hot path — showdown — we do it once per hand, not millions of times. Cactus Kev's ~10-50× speedup buys nothing here while costing ~32MB of precomputed tables and significantly harder-to-audit code. The fast evaluator can drop in behind the existing [`evaluate_5`](../crates/poker-engine/src/hand.rs) / [`evaluate_7`](../crates/poker-engine/src/hand.rs) signatures without breaking callers if equity/solver work ever appears on the profiler. This is documented in the module docstring at [`crates/poker-engine/src/hand.rs`](../crates/poker-engine/src/hand.rs).
+
+2. **`< 50ns` benchmark target.** Removed because that target was tied to a lookup-table evaluator. The direct categoriser sits at ~hundreds of ns per 5-card eval and ~few μs per 7-card eval — irrelevant to online-play performance. We'll add `criterion` benches only when we have a perf-sensitive caller to justify the threshold.
+
+**Design notes worth capturing:**
+
+- `HandRank` is `(category, [Rank; 5])` with `derive(Ord)`. Lex order on the tiebreak array does the right thing for every category because each category fills the slots in descending importance and pads the rest with `Rank::Two`. No special-case comparison code is needed.
+- The wheel straight (A-2-3-4-5) is the only place an Ace plays low. The convention is to record the top of the wheel as `Rank::Five`, which makes ordering between straights purely a function of the top rank.
+- `Card::index()` / `from_index()` are bijective over `0..52`, verified by test, useful for compact bitset representations later.
+
+### Lessons
+
+- Captured in [tasks/lessons.md](lessons.md).

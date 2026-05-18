@@ -15,7 +15,7 @@
 //! ## Module map
 //!
 //! - [`card`]   — `Card`, `Rank`, `Suit`, `Deck`.
-//! - [`hand`]   — 7-card hand evaluator and `HandRank`.
+//! - [`hand`]   — 5- and 7-card hand evaluator and `HandRank`.
 //! - [`state`]  — NLHE table state machine (implemented in later phases).
 
 #![forbid(unsafe_code)]
@@ -23,3 +23,6 @@
 pub mod card;
 pub mod hand;
 pub mod state;
+
+pub use crate::card::{Card, Deck, Rank, Suit};
+pub use crate::hand::{evaluate_5, evaluate_7, HandCategory, HandRank};
