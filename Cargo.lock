@@ -450,6 +450,7 @@ dependencies = [
 name = "poker-engine"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "proptest",
  "rand 0.8.6",
  "rand_chacha 0.3.1",

@@ -16,7 +16,7 @@
 //!
 //! - [`card`]   — `Card`, `Rank`, `Suit`, `Deck`.
 //! - [`hand`]   — 5- and 7-card hand evaluator and `HandRank`.
-//! - [`state`]  — NLHE table state machine (implemented in later phases).
+//! - [`state`]  — NLHE table state machine: `TableState`, `Action`, `HandEvent`.
 
 #![forbid(unsafe_code)]
 

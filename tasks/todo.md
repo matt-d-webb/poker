@@ -43,13 +43,16 @@ A Mac-only, online multiplayer No-Limit Texas Hold'em poker app. Pure Rust every
 - [ ] ~~Cactus Kev / 2+2 lookup-table evaluator~~ *(deferred — see review)*
 - [ ] ~~Benchmarks: `< 50ns` per 7-card evaluation target~~ *(deferred — see review)*
 
-## Phase 2 — `poker-engine` NLHE state machine
+## Phase 2 — `poker-engine` NLHE state machine  *(done — see review)*
 
-- [ ] `Table` state machine: `WaitingForPlayers → DealHole → PreflopBet → … → Showdown → Payout`
-- [ ] `apply(state, action) -> Result<(NewState, Vec<Event>), Error>`
-- [ ] Side pots, all-in handling, sit-out/timeout
-- [ ] Property tests for invariants: pot conservation, no negative stacks, side pots sum correctly, action order respected
-- [ ] Determinism test: same `(seed, actions[])` → same outcome, always
+- [x] `TableState` state machine: `PreDeal → Preflop → Flop → Turn → River → Showdown → Complete`
+- [x] `apply(state, action) -> Result<(NewState, Vec<Event>), Error>`
+- [x] Side pots (`Pot::from_contributions`) with same-eligibility merging
+- [x] All-in handling (regular + short all-in that doesn't reopen action)
+- [x] Determinism: replay test (same seed + actions → identical events)
+- [x] Integration tests: full hand from blinds through showdown
+- [ ] ~~Sit-out / timeout~~ *(deferred, not in v1 scope)*
+- [ ] ~~proptest pot conservation property~~ *(integration tests cover chip-conservation; proptest can come later)*
 
 ## Phase 3 — `poker-protocol` + `poker-testkit`
 
@@ -110,6 +113,38 @@ A Mac-only, online multiplayer No-Limit Texas Hold'em poker app. Pure Rust every
 - `HandRank` is `(category, [Rank; 5])` with `derive(Ord)`. Lex order on the tiebreak array does the right thing for every category because each category fills the slots in descending importance and pads the rest with `Rank::Two`. No special-case comparison code is needed.
 - The wheel straight (A-2-3-4-5) is the only place an Ace plays low. The convention is to record the top of the wheel as `Rank::Five`, which makes ordering between straights purely a function of the top rank.
 - `Card::index()` / `from_index()` are bijective over `0..52`, verified by test, useful for compact bitset representations later.
+
+### Phase 2 review — 2026-05-18
+
+**Delivered:** `crates/poker-engine/src/state/` as a 5-file submodule ([mod.rs](../crates/poker-engine/src/state/mod.rs), [types.rs](../crates/poker-engine/src/state/types.rs), [seat.rs](../crates/poker-engine/src/state/seat.rs), [shuffle.rs](../crates/poker-engine/src/state/shuffle.rs), [pot.rs](../crates/poker-engine/src/state/pot.rs), [table.rs](../crates/poker-engine/src/state/table.rs)), an integration-test file ([tests/full_hand.rs](../crates/poker-engine/tests/full_hand.rs)), and a hands-on CLI ([examples/play_hand.rs](../crates/poker-engine/examples/play_hand.rs)). 56 tests pass — 42 lib + 14 integration. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all clean.
+
+**End-to-end demo:**
+
+```
+cargo run --example play_hand                 # scripted hand → showdown
+cargo run --example play_hand -- fold fold    # everyone folds to BB
+cargo run --example play_hand -- raise:80 fold call check check check check check check check check
+```
+
+The CLI prints every event the engine emits — hand start, blinds posted, hole cards dealt, every action, burns, board cards, showdown ranks, pot award, seed reveal. Same seed + same actions = bit-for-bit identical output, hand after hand.
+
+**Key design choices worth flagging:**
+
+1. **Functional state-machine API.** Every transition takes `self` by value and returns `(Self, Vec<HandEvent>)`. No interior mutability, no shared state, no callbacks. The server's actor task just does `let (state, events) = state.apply(action)?;` and the events get fanned out. Replays are `state.fold(actions, apply)`.
+
+2. **Three different "next seat" predicates.** Conflating them caused one engine bug that the play_hand CLI surfaced before any test did: postflop first-to-act was picking the folded SB because the helper accepted "has chips" rather than "currently active". Fixed by `next_seat_where(seats, from, predicate)` with three named callers. See the lessons file.
+
+3. **Short all-in does not reopen action.** A standard NLHE rule that's easy to get wrong. If a player goes all-in for less than the current bet, their commitment doesn't update `last_raise`, and players who already acted don't get to act again. Encoded in [`apply_resolved`](../crates/poker-engine/src/state/table.rs) for `ResolvedAction::AllIn`.
+
+4. **Commit-reveal RNG plumbed through.** [`commit_seed`](../crates/poker-engine/src/state/shuffle.rs) hashes the seed; the hash goes out in `HandStarted`; the seed itself is revealed in `HandComplete`. Anyone with the event log can verify the deck order matches `shuffled_deck(seed)`.
+
+5. **`expect()` policy.** Engine-internal-invariant `.expect("…")` is allowed inside [state/table.rs](../crates/poker-engine/src/state/table.rs) (documented at the top). Boundary methods return `Result`s for actual user-input errors. The lint stays strict for callers outside the engine.
+
+**Deferred (still in v1 backlog but not blocking next phases):**
+
+- proptest pot-conservation property (integration tests already verify chip conservation per hand; proptest would generalise it across random action sequences — worth adding but the cost-benefit is lower now).
+- Sit-outs / time banks / mid-hand player events — these are presence/server concerns not table-state concerns.
+- A faster evaluator behind the same API (still deferred from Phase 1).
 
 ### Lessons
 

@@ -27,13 +27,15 @@
 //! [`Rank::Five`] — that's the convention that makes ordering between straights work
 //! purely on the top card.
 
+use serde::{Deserialize, Serialize};
+
 use crate::card::{Card, Rank};
 
 /// The nine standard NLHE hand categories, in ascending strength.
 ///
 /// `derive(Ord)` orders these in declaration order, so [`HandCategory::HighCard`]
 /// `< … <` [`HandCategory::StraightFlush`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HandCategory {
     /// No pair, no straight, no flush. Tiebreak: five card ranks descending.
     HighCard,
@@ -60,7 +62,7 @@ pub enum HandCategory {
 /// The internal layout — `(category, tiebreak)` where `tiebreak` is descending-importance
 /// — lets `derive(Ord)` produce the correct total order for NLHE. See the module docs for
 /// how each category fills `tiebreak`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HandRank {
     /// The hand's category. Compared first.
     pub category: HandCategory,
