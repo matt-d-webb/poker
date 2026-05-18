@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/poker-engine",
+    "crates/poker-protocol",
+    "crates/poker-server",
+    "crates/poker-client",
+    "crates/poker-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "UNLICENSED"
+publish = false
+authors = ["pp contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery  = { level = "warn", priority = -1 }
+
+# Hard rules: catching real bugs.
+unwrap_used    = "warn"
+expect_used    = "warn"
+panic          = "warn"
+todo           = "warn"
+dbg_macro      = "warn"
+print_stdout   = "warn"
+print_stderr   = "warn"
+
+# Noise: stylistic / prose lints that fire on every other line of docs or on
+# the shape of small public APIs without finding real problems.
+module_name_repetitions = "allow"
+must_use_candidate      = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+doc_markdown            = "allow"   # fires on product names (PostgreSQL, AppKit, etc.)
+missing_const_for_fn    = "allow"   # noisy on placeholder mains and trait-impl methods
+option_if_let_else      = "allow"
+redundant_pub_crate     = "allow"
+
+[workspace.dependencies]
+# Shared crates
+poker-engine    = { path = "crates/poker-engine" }
+poker-protocol  = { path = "crates/poker-protocol" }
+poker-testkit   = { path = "crates/poker-testkit" }
+
+# Async runtime
+tokio           = { version = "1.42", default-features = false }
+
+# Serialization (wire format)
+postcard        = { version = "1.0", default-features = false, features = ["use-std"] }
+serde           = { version = "1.0", default-features = false, features = ["derive"] }
+
+# Crypto / RNG
+getrandom       = "0.2"
+rand            = { version = "0.8", default-features = false }
+rand_chacha     = { version = "0.3", default-features = false }
+blake3          = "1.5"
+
+# Errors
+thiserror       = "1.0"
+
+# Logging / tracing
+tracing         = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+proptest        = "1.5"
+rstest          = "0.23"
+criterion       = { version = "0.5", default-features = false }
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 2          # property tests run thousands of iterations; release-ish is worth it
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+panic = "abort"

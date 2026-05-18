@@ -1,0 +1,12 @@
+edition = "2021"
+max_width = 100
+use_small_heuristics = "Max"
+reorder_imports = true
+newline_style = "Unix"
+
+# Note: imports_granularity and group_imports are nightly-only. We keep them
+# documented here so the convention is clear; turn them on once we move to
+# nightly or once they stabilize.
+# unstable_features = true
+# imports_granularity = "Crate"
+# group_imports = "StdExternalCrate"

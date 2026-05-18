@@ -1,0 +1,29 @@
+[package]
+name = "poker-server"
+description = "Authoritative game server: tokio actor-per-table, TLS WebSocket, postgres + redis."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+poker-engine   = { workspace = true }
+poker-protocol = { workspace = true }
+tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util"] }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror      = { workspace = true }
+getrandom      = { workspace = true }
+blake3         = { workspace = true }
+
+[dev-dependencies]
+poker-testkit  = { workspace = true }
+tokio          = { workspace = true, features = ["test-util"] }
+
+[[bin]]
+name = "poker-server"
+path = "src/main.rs"
