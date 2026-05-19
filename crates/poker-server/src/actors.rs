@@ -18,7 +18,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use poker_engine::state::{Action, HandEvent, NewSeat, PlayerId, SeatId, Stakes, TableState};
 use poker_protocol::ServerMsg;
@@ -78,6 +78,29 @@ impl LobbyHandle {
             .map_err(|_| "lobby unavailable".to_owned())?;
         reply_rx.await.map_err(|_| "lobby response dropped".to_owned())?
     }
+
+    /// Attach a spectator to the most recently spawned table.
+    ///
+    /// Returns `Err` if no table has been spawned yet (the lobby is still
+    /// filling up its first batch of seated players).
+    pub async fn spectate(&self, out: mpsc::Sender<ServerMsg>) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(LobbyMsg::Spectate { out, reply: reply_tx })
+            .await
+            .map_err(|_| "lobby unavailable".to_owned())?;
+        reply_rx.await.map_err(|_| "lobby response dropped".to_owned())?
+    }
+
+    /// Tell the lobby a player's connection has dropped. Fire-and-forget.
+    ///
+    /// This is the proactive signal — relying on `mpsc::Sender::send` to fail
+    /// when the receiver dies is too slow under TCP buffering and lets the
+    /// per-seat queue fill up before the table notices. With this notification
+    /// the table can auto-fold the seat on its very next turn.
+    pub async fn disconnect(&self, player_id: PlayerId) {
+        let _ = self.tx.send(LobbyMsg::Disconnect { player_id }).await;
+    }
 }
 
 /// Commands the lobby accepts.
@@ -100,6 +123,18 @@ pub enum LobbyMsg {
         action: Action,
         /// Oneshot for any error.
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Attach a spectator to the most recent table.
+    Spectate {
+        /// Sender to deliver public events to.
+        out: mpsc::Sender<ServerMsg>,
+        /// Oneshot acknowledging attachment (or returning an error).
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// A player's connection dropped. The lobby forwards to the right table.
+    Disconnect {
+        /// The departing player.
+        player_id: PlayerId,
     },
 }
 
@@ -130,6 +165,9 @@ pub struct LobbyActor {
     /// Entries remain after the hand ends — `Act` to a dead table just returns an
     /// "actor unavailable" error.
     tables: HashMap<PlayerId, TableHandle>,
+    /// Most recently spawned table — spectators attach here. Replaced each
+    /// time a fresh batch fills.
+    latest_table: Option<TableHandle>,
 }
 
 impl LobbyActor {
@@ -137,7 +175,8 @@ impl LobbyActor {
     #[must_use]
     pub fn spawn() -> LobbyHandle {
         let (tx, rx) = mpsc::channel(ACTOR_CHANNEL_CAPACITY);
-        let actor = Self { pending: PendingTable::new(), tables: HashMap::new() };
+        let actor =
+            Self { pending: PendingTable::new(), tables: HashMap::new(), latest_table: None };
         tokio::spawn(actor.run(rx));
         LobbyHandle { tx }
     }
@@ -171,6 +210,7 @@ impl LobbyActor {
                     for pid in player_ids {
                         self.tables.insert(pid, handle.clone());
                     }
+                    self.latest_table = Some(handle);
                 }
             }
             LobbyMsg::Act { player_id, action, reply } => match self.tables.get(&player_id) {
@@ -182,6 +222,23 @@ impl LobbyActor {
                     let _ = reply.send(Err(format!("no table for player {player_id:?}")));
                 }
             },
+            LobbyMsg::Spectate { out, reply } => match &self.latest_table {
+                Some(handle) => {
+                    let r = handle.spectate(out).await;
+                    let _ = reply.send(r);
+                }
+                None => {
+                    let _ = reply.send(Err("no active table to spectate yet".to_owned()));
+                }
+            },
+            LobbyMsg::Disconnect { player_id } => {
+                if let Some(handle) = self.tables.get(&player_id) {
+                    handle.disconnect(player_id).await;
+                }
+                // Either way we remove the player from the routing map; they
+                // can't act after dropping.
+                self.tables.remove(&player_id);
+            }
         }
     }
 }
@@ -200,6 +257,20 @@ pub enum TableMsg {
         /// What they did.
         action: Action,
     },
+    /// Subscribe a connection to receive all public events from this table
+    /// without taking a seat. The connection sees Events but not private
+    /// `HoleCards`.
+    Spectate {
+        /// Sender to deliver `ServerMsg::Event(_)` to.
+        out: mpsc::Sender<ServerMsg>,
+        /// Acknowledge once the spectator is attached.
+        reply: oneshot::Sender<()>,
+    },
+    /// A player's connection has dropped. Auto-fold them on their next turn.
+    Disconnect {
+        /// The departing player.
+        player_id: PlayerId,
+    },
 }
 
 /// Handle to a table actor. Held by the lobby (for the lifetime of the hand) and by
@@ -216,6 +287,21 @@ impl TableHandle {
             .send(TableMsg::Act { player_id, action })
             .await
             .map_err(|_| "table actor unavailable".to_owned())
+    }
+
+    /// Subscribe a connection to receive public events from this table.
+    pub async fn spectate(&self, out: mpsc::Sender<ServerMsg>) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(TableMsg::Spectate { out, reply: reply_tx })
+            .await
+            .map_err(|_| "table actor unavailable".to_owned())?;
+        reply_rx.await.map_err(|_| "table response dropped".to_owned())
+    }
+
+    /// Inform the table that a player's connection has dropped.
+    pub async fn disconnect(&self, player_id: PlayerId) {
+        let _ = self.tx.send(TableMsg::Disconnect { player_id }).await;
     }
 }
 
@@ -234,6 +320,12 @@ struct TableActor {
     out_by_seat: HashMap<SeatId, mpsc::Sender<ServerMsg>>,
     /// Reverse map for inbound commands.
     seat_by_player: HashMap<PlayerId, SeatId>,
+    /// Seats whose connection has dropped. They are auto-folded on their
+    /// next turn. Reset is impossible — once you disconnect, you sit out
+    /// for the rest of the table's life (re-connect would need a new seat).
+    disconnected_seats: HashSet<SeatId>,
+    /// Spectators get every public `Event`; hole cards stay private.
+    spectators: Vec<mpsc::Sender<ServerMsg>>,
 }
 
 impl TableActor {
@@ -264,7 +356,13 @@ impl TableActor {
             seat_by_player.insert(player_id, seat_id);
         }
 
-        let actor = Self { state: Some(state), out_by_seat, seat_by_player };
+        let actor = Self {
+            state: Some(state),
+            out_by_seat,
+            seat_by_player,
+            disconnected_seats: HashSet::new(),
+            spectators: Vec::new(),
+        };
 
         tokio::spawn(actor.run(rx));
         handle
@@ -320,6 +418,26 @@ impl TableActor {
                             break true;
                         }
                     }
+                    TableMsg::Spectate { out, reply } => {
+                        self.spectators.push(out);
+                        let _ = reply.send(());
+                        info!(total = self.spectators.len(), "spectator attached");
+                    }
+                    TableMsg::Disconnect { player_id } => {
+                        if let Some(&seat_id) = self.seat_by_player.get(&player_id) {
+                            if self.disconnected_seats.insert(seat_id) {
+                                info!(?seat_id, "player dropped — seat will auto-fold");
+                            }
+                            self.out_by_seat.remove(&seat_id);
+                            // If it's now this seat's turn we may have just unblocked
+                            // the hand — kick the auto-fold loop by re-dispatching an
+                            // empty event batch.
+                            self.dispatch_events(Vec::new()).await;
+                            if self.hand_is_complete() {
+                                break true;
+                            }
+                        }
+                    }
                 }
             };
             if !hand_finished {
@@ -363,11 +481,32 @@ impl TableActor {
             .is_some_and(|s| matches!(s.street, poker_engine::state::Street::Complete))
     }
 
-    /// Broadcast a single ServerMsg to every seat.
-    async fn broadcast(&self, msg: ServerMsg) {
-        for out in self.out_by_seat.values() {
-            let _ = out.send(msg.clone()).await;
+    /// Broadcast a single `ServerMsg` to every seat and spectator.
+    ///
+    /// A failed send tells us the connection is gone. Seated players that
+    /// drop are marked for auto-fold; spectators are pruned silently.
+    async fn broadcast(&mut self, msg: ServerMsg) {
+        let mut dropped_seats: Vec<SeatId> = Vec::new();
+        for (seat_id, out) in &self.out_by_seat {
+            if out.send(msg.clone()).await.is_err() {
+                dropped_seats.push(*seat_id);
+            }
         }
+        for seat_id in dropped_seats {
+            if self.disconnected_seats.insert(seat_id) {
+                info!(?seat_id, "seat disconnected — auto-folding on next turn");
+            }
+            self.out_by_seat.remove(&seat_id);
+        }
+        // Prune dead spectators in-place.
+        self.spectators.retain(|tx| !tx.is_closed());
+        let mut still_live = Vec::with_capacity(self.spectators.len());
+        for tx in std::mem::take(&mut self.spectators) {
+            if tx.send(msg.clone()).await.is_ok() {
+                still_live.push(tx);
+            }
+        }
+        self.spectators = still_live;
     }
 
     async fn send_to(&self, seat: SeatId, msg: ServerMsg) {
@@ -378,34 +517,62 @@ impl TableActor {
 
     /// Forward engine events to the right subscribers. Public events go to everyone;
     /// hole cards are private to their owner.
-    async fn dispatch_events(&self, events: Vec<HandEvent>) {
-        for event in events {
-            self.broadcast(ServerMsg::Event(event.clone())).await;
-            if matches!(event, HandEvent::HoleCardsDealt) {
-                self.deal_hole_cards_privately().await;
+    ///
+    /// If after a batch the seat-to-act is disconnected, auto-fold for them and
+    /// loop until either a connected seat is to act or the hand completes. This
+    /// is what keeps the table moving when a player drops mid-hand.
+    async fn dispatch_events(&mut self, events: Vec<HandEvent>) {
+        let mut pending = events;
+        loop {
+            for event in std::mem::take(&mut pending) {
+                self.broadcast(ServerMsg::Event(event.clone())).await;
+                if matches!(event, HandEvent::HoleCardsDealt) {
+                    self.deal_hole_cards_privately().await;
+                }
             }
-        }
-        // After every batch, broadcast whose turn it is next (if anyone). Clients
-        // gate their `Act` sends on this so they don't spam during run-outs.
-        if let Some(state) = &self.state {
-            if let Some(seat_id) = state.to_act {
-                self.broadcast(ServerMsg::ActionRequired { hand_id: state.hand_id, seat_id }).await;
+            let Some(state) = &self.state else { return };
+            let Some(seat_id) = state.to_act else { return };
+            if self.disconnected_seats.contains(&seat_id) {
+                // Auto-fold for the dropped seat, generate more events, loop.
+                let owned = self.state.take().expect("state present mid-hand");
+                match owned.apply(poker_engine::state::Action::Fold) {
+                    Ok((s, ev)) => {
+                        self.state = Some(s);
+                        pending = ev;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(?seat_id, "auto-fold for dropped seat failed: {e}");
+                        return;
+                    }
+                }
             }
+            // A connected seat is up. Tell everyone whose turn it is and stop.
+            self.broadcast(ServerMsg::ActionRequired { hand_id: state.hand_id, seat_id }).await;
+            return;
         }
     }
 
-    async fn deal_hole_cards_privately(&self) {
-        let Some(state) = &self.state else { return };
-        for seat in &state.seats {
-            let Some(cards) = seat.hole_cards else { continue };
-            if let Some(out) = self.out_by_seat.get(&seat.id) {
-                let _ = out
-                    .send(ServerMsg::HoleCards {
-                        hand_id: state.hand_id,
-                        cards: [cards[0], cards[1]],
-                    })
-                    .await;
+    async fn deal_hole_cards_privately(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        // Collect (seat_id, cards) first so we can drop the &state borrow before
+        // taking the &mut self for broadcasting via `out_by_seat`.
+        let to_send: Vec<(SeatId, [poker_engine::card::Card; 2], u64)> = state
+            .seats
+            .iter()
+            .filter_map(|s| s.hole_cards.map(|c| (s.id, [c[0], c[1]], state.hand_id)))
+            .collect();
+        let mut dropped: Vec<SeatId> = Vec::new();
+        for (seat_id, cards, hand_id) in to_send {
+            if let Some(out) = self.out_by_seat.get(&seat_id) {
+                if out.send(ServerMsg::HoleCards { hand_id, cards }).await.is_err() {
+                    dropped.push(seat_id);
+                }
             }
+        }
+        for seat_id in dropped {
+            self.disconnected_seats.insert(seat_id);
+            self.out_by_seat.remove(&seat_id);
         }
     }
 }

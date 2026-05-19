@@ -66,6 +66,10 @@ pub enum ClientMsg {
     },
     /// Take the next available seat at the lobby's open table.
     JoinTable,
+    /// Watch the most recently spawned table without taking a seat. The server
+    /// streams all public `Event`s to the connection but no private hole cards.
+    /// Spectators cannot send `Act` (the server will reject if they try).
+    Spectate,
     /// Take an action in the current hand. Must be sitting at a table with a hand
     /// in progress where it's this seat's turn.
     Act(Action),

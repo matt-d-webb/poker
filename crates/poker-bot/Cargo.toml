@@ -1,0 +1,32 @@
+[package]
+name = "poker-bot"
+description = "Simulated player strategies + runner. Connects to a poker-server like any other client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+poker-engine   = { workspace = true }
+poker-protocol = { workspace = true }
+tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = { workspace = true }
+tokio-rustls   = { workspace = true }
+rustls         = { workspace = true }
+futures-util   = { workspace = true }
+rand           = { workspace = true, features = ["std", "std_rng"] }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror      = { workspace = true }
+
+[dev-dependencies]
+poker-server   = { path = "../poker-server" }
+tokio          = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "spawn"
+path = "examples/spawn.rs"

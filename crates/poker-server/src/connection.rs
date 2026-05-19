@@ -145,6 +145,19 @@ pub async fn handle_connection(
                     }
                 }
             }
+            ClientMsg::Spectate => {
+                if player_id.is_none() {
+                    let _ = out_tx
+                        .send(ServerMsg::Error("must Hello before Spectate".to_owned()))
+                        .await;
+                    continue;
+                }
+                if let Err(e) = lobby.spectate(out_tx.clone()).await {
+                    let _ = out_tx.send(ServerMsg::Error(e)).await;
+                } else {
+                    info!(%peer, "spectator attached");
+                }
+            }
             ClientMsg::Act(action) => {
                 let Some(pid) = player_id else {
                     let _ = out_tx.send(ServerMsg::Error("must Hello before Act".to_owned())).await;
@@ -158,6 +171,13 @@ pub async fn handle_connection(
                 let _ = out_tx.send(ServerMsg::Pong).await;
             }
         }
+    }
+
+    // Tell the lobby immediately that the player has gone, so the table can
+    // auto-fold their seat on the next turn rather than waiting for an mpsc
+    // send to fail (which can be delayed by TCP buffering).
+    if let Some(pid) = player_id {
+        lobby.disconnect(pid).await;
     }
 
     drop(out_tx);

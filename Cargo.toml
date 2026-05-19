@@ -5,6 +5,7 @@ members = [
     "crates/poker-protocol",
     "crates/poker-server",
     "crates/poker-client",
+    "crates/poker-bot",
     "crates/poker-testkit",
 ]
 

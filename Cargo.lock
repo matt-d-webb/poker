@@ -2138,6 +2138,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "poker-bot"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "poker-engine",
+ "poker-protocol",
+ "poker-server",
+ "rand 0.8.6",
+ "rustls",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "poker-client"
 version = "0.1.0"
 dependencies = [
